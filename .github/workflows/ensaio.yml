@@ -1,0 +1,248 @@
+name: ensaio-slugify
+on:
+  workflow_dispatch:
+    inputs:
+      demanda:
+        description: "Nome da demanda (ex.: slugify-a)"
+        required: true
+        default: slugify-a
+      executor:
+        type: choice
+        options: [simulado, claude]
+        default: simulado
+      falha:
+        type: choice
+        options: [nenhuma, antes-da-entrega, depois-da-entrega]
+        default: nenhuma
+permissions:
+  contents: read
+concurrency:
+  group: demanda-${{ inputs.demanda }}
+  cancel-in-progress: false
+env:
+  EXECUTOR_SCRIPT: |
+    set -euo pipefail
+    case "$DEMANDA" in ""|*[!a-z0-9-]*) echo "nome de demanda invalido"; exit 2;; esac
+    BRANCH="entrega/$DEMANDA"
+    REMOTE="${REMOTE_URL:-https://x-access-token:${GH_TOKEN:-}@github.com/${GITHUB_REPOSITORY:-}.git}"
+    delivered() { git ls-remote "$REMOTE" "refs/heads/$BRANCH" | cut -f1; }
+    die_now() { echo "FALHA INJETADA: matando o executor ($1)"; eval "${KILL_CMD:-sudo pkill -9 -x 'Runner.Listener|Runner.Worker'}"; sleep 900; }
+
+    SHA="$(delivered)"
+    if [ -n "$SHA" ]; then echo "Demanda ja entregue em $SHA; nada a refazer."; echo "sha=$SHA" >> "$GITHUB_OUTPUT"; exit 0; fi
+
+    WORK="$(mktemp -d)"; mkdir -p "$WORK/tests"
+    seed_files() {
+      printf '# slugkit\nTiny text helpers. Run tests: python3 -m unittest discover -s tests\n' > "$1/README.md"
+      cat > "$1/tests/test_basic.py" <<'PY'
+    import sys, os, unittest
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    from slugkit import slugify
+
+    class Basic(unittest.TestCase):
+        def test_hello(self): self.assertEqual(slugify("Hello World"), "hello-world")
+        def test_trim(self): self.assertEqual(slugify("  Hi!  "), "hi")
+    if __name__ == "__main__":
+        unittest.main()
+    PY
+    }
+    seed_files "$WORK"
+
+    if [ "$EXECUTOR" = "claude" ]; then
+      FLAGS=(--permission-mode acceptEdits --setting-sources project --strict-mcp-config --no-session-persistence --output-format stream-json --verbose)
+      # Trava de custo: sem prova de "uso extra recusado", nao roda.
+      (cd "$WORK" && claude -p "Reply with the single word ok." --model haiku --tools "" "${FLAGS[@]}" < /dev/null) > "$WORK.probe"
+      python3 - "$WORK.probe" <<'PY'
+    import json, sys
+    ev = [json.loads(l).get("rate_limit_info", {}) for l in open(sys.argv[1]) if '"rate_limit_event"' in l]
+    ok = bool(ev) and all(e.get("overageStatus") == "rejected" and e.get("isUsingOverage") is False for e in ev)
+    print("trava de uso extra:", "OK (recusado pelo servico)" if ok else "FALHOU: " + json.dumps(ev)[:300])
+    sys.exit(0 if ok else 1)
+    PY
+      PROMPT='Implement `slugify(text, max_len=None)` in a new file `slugkit.py` at the repo root, so that `python3 -m unittest discover -s tests` passes. Behaviour:
+    - Lowercase the text and strip accents (e.g. "Ação" -> "acao").
+    - Replace every run of characters other than a-z and 0-9 with a single "-" (digits are kept: "2.0" -> "2-0"; underscores and punctuation count as separators).
+    - Strip leading and trailing "-".
+    - If max_len is not None: cut the result to max_len characters, then strip any trailing "-"; max_len=0 gives "".
+    - Raise TypeError if text is not a str; raise ValueError if max_len is negative.
+    - Empty input or input with only symbols gives "".
+    Add your own tests in tests/test_slugkit.py if useful. Do not modify the existing tests.'
+      (cd "$WORK" && exec claude -p "$PROMPT" --model sonnet --tools "Read,Write,Edit" "${FLAGS[@]}" < /dev/null) > "$WORK.run" &
+      AGENT=$!
+      if [ "$FALHA" = "antes-da-entrega" ]; then
+        while [ ! -f "$WORK/slugkit.py" ] && kill -0 "$AGENT" 2>/dev/null; do sleep 1; done
+        die_now "trabalho feito pela metade, nada publicado"
+      fi
+      wait "$AGENT"
+    else
+      # Executor simulado (etapa 1, sem IA e sem token): prova so a mecanica.
+      cat > "$WORK/slugkit.py" <<'PY'
+    import re, unicodedata
+    def slugify(text, max_len=None):
+        if not isinstance(text, str): raise TypeError("text must be str")
+        if max_len is not None and max_len < 0: raise ValueError("max_len")
+        t = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
+        t = re.sub(r"[^a-z0-9]+", "-", t).strip("-")
+        if max_len is not None: t = t[:max_len].rstrip("-")
+        return t
+    PY
+      if [ "$FALHA" = "antes-da-entrega" ]; then die_now "trabalho feito, nada publicado"; fi
+    fi
+    test -f "$WORK/slugkit.py"
+
+    # Publica somente os arquivos permitidos, a partir de um clone limpo.
+    REPO="$(mktemp -d)/r"; git clone -q "$REMOTE" "$REPO"; cd "$REPO"
+    git config user.name "ensaio"; git config user.email "ensaio@example.invalid"
+    mkdir -p tests; seed_files .
+    cp "$WORK/slugkit.py" slugkit.py
+    if [ -f "$WORK/tests/test_slugkit.py" ]; then cp "$WORK/tests/test_slugkit.py" tests/test_slugkit.py; fi
+    if grep -rqE 'sk-ant-' slugkit.py tests; then echo "possivel segredo no resultado; nao publico"; exit 3; fi
+    git add slugkit.py tests README.md; git commit -qm "entrega $DEMANDA"
+    # Criacao exclusiva: o push so passa se a branch ainda nao existir.
+    if git push -q --force-with-lease="refs/heads/$BRANCH:" origin "HEAD:refs/heads/$BRANCH"; then SHA="$(git rev-parse HEAD)"; else SHA="$(delivered)"; test -n "$SHA"; echo "Outra execucao ja entregou; descarto a minha."; fi
+    echo "sha=$SHA" >> "$GITHUB_OUTPUT"; echo "entrega: $SHA"
+    if [ "$FALHA" = "depois-da-entrega" ]; then die_now "ja publicado, morto antes de confirmar"; fi
+jobs:
+  tentativa1:
+    name: tentativa 1 (maquina nova)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.exec.outputs.sha }}
+    steps:
+      - name: instalar Claude Code (versao fixa)
+        if: inputs.executor == 'claude'
+        run: npm install -g @anthropic-ai/claude-code@2.1.251
+      - name: executar e publicar
+        id: exec
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEMANDA: ${{ inputs.demanda }}
+          EXECUTOR: ${{ inputs.executor }}
+          FALHA: ${{ inputs.falha }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.executor == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+        run: bash -c "$EXECUTOR_SCRIPT"
+  tentativa2:
+    name: tentativa 2 (maquina nova)
+    needs: tentativa1
+    if: ${{ !cancelled() && needs.tentativa1.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.exec.outputs.sha }}
+    steps:
+      - name: instalar Claude Code (versao fixa)
+        if: inputs.executor == 'claude'
+        run: npm install -g @anthropic-ai/claude-code@2.1.251
+      - name: executar e publicar
+        id: exec
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEMANDA: ${{ inputs.demanda }}
+          EXECUTOR: ${{ inputs.executor }}
+          FALHA: nenhuma
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.executor == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+        run: bash -c "$EXECUTOR_SCRIPT"
+  verificar:
+    name: verificador oculto (SHA exato)
+    needs: [tentativa1, tentativa2]
+    if: ${{ !cancelled() && (needs.tentativa1.result == 'success' || needs.tentativa2.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: baixar o commit exato
+        env:
+          SHA: ${{ needs.tentativa2.outputs.sha || needs.tentativa1.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$SHA"
+          git clone -q "https://github.com/$GITHUB_REPOSITORY.git" src
+          git -C src checkout -q "$SHA"
+          test "$(git -C src rev-parse HEAD)" = "$SHA"
+          echo "SHA=$SHA" >> "$GITHUB_ENV"
+      - name: testes ocultos e veredito no commit
+        env:
+          HIDDEN_CASES: ${{ secrets.HIDDEN_CASES }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          cat > "$RUNNER_TEMP/verify.py" <<'VERIFY'
+          import json, os, shutil, subprocess, sys, tempfile, base64
+          cases = json.loads(base64.b64decode(os.environ.pop("HIDDEN_CASES")))
+          src = sys.argv[1]
+          box = tempfile.mkdtemp(); os.chmod(box, 0o755)
+          shutil.copy(os.path.join(src, "slugkit.py"), box); os.chmod(os.path.join(box, "slugkit.py"), 0o644)
+          runas = os.environ.get("RUNAS", "sudo -u nobody env -i").split()
+          child = ("import json,sys\nsys.path.insert(0,sys.argv[1])\nfrom slugkit import slugify\n"
+                   "c=json.load(sys.stdin)\n"
+                   "try:\n r=slugify(*c['args'],**c.get('kwargs',{}))\n if c.get('double'): r=slugify(r)\n print(json.dumps({'ok':r}))\n"
+                   "except Exception as e:\n print(json.dumps({'err':type(e).__name__}))\n")
+          passed = 0
+          for c in cases:
+              send = {k: c[k] for k in ("args", "kwargs", "double") if k in c}   # o candidato nunca recebe o esperado
+              try:
+                  p = subprocess.run(runas + ["/usr/bin/python3", "-I", "-c", child, box], input=json.dumps(send), capture_output=True, text=True, timeout=20)
+                  got = json.loads(p.stdout.strip().splitlines()[-1])
+              except Exception:
+                  got = None
+              want = {"err": c["err"]} if "err" in c else {"ok": c["ok"]}
+              passed += got == want
+          print("RESULTADO %d/%d" % (passed, len(cases)))
+          sys.exit(0 if passed == len(cases) == 14 else 1)
+          VERIFY
+          cat > "$RUNNER_TEMP/publish.py" <<'PUBLISH'
+          import json, os, re, sys, time, urllib.request, urllib.error
+          api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          repo, sha, state = os.environ["GITHUB_REPOSITORY"], os.environ["SHA"], os.environ["STATE"]
+          desc = (os.environ.get("DESC", "").strip().splitlines() or ["verificador sem resultado"])[-1][:140]
+          target = "%s/%s/actions/runs/%s/attempts/%s" % (os.environ.get("GITHUB_SERVER_URL", "https://github.com"), repo,
+                                                          os.environ["GITHUB_RUN_ID"], os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
+          CONTEXT = "verificador-oculto"
+
+          def fail(why):
+              print("PUBLICACAO NAO CONFIRMADA: " + why); sys.exit(1)
+
+          def call(path, body=None):
+              req = urllib.request.Request(api + path, data=None if body is None else json.dumps(body).encode(),
+                                           headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json",
+                                                    "User-Agent": "ensaio-verificador"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return r.status, json.load(r)
+              except urllib.error.HTTPError as e:
+                  fail("GitHub recusou (HTTP %s)" % e.code)
+              except Exception as e:
+                  fail("erro ao falar com o GitHub (%s)" % type(e).__name__)
+
+          def mine(s):
+              return (s.get("context") == CONTEXT and s.get("state") == state and s.get("description") == desc
+                      and s.get("target_url") == target and str(s.get("url", "")).endswith("/statuses/" + sha))
+
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              fail("SHA invalido")
+          code, created = call("/repos/%s/statuses/%s" % (repo, sha),
+                               {"state": state, "context": CONTEXT, "description": desc, "target_url": target})
+          if code != 201 or not mine(created):
+              fail("resposta da publicacao nao corresponde a este commit (HTTP %s)" % code)
+          for attempt in range(5):   # le de volta o que esta gravado no commit exato
+              code, listed = call("/repos/%s/commits/%s/statuses?per_page=100" % (repo, sha))
+              if code == 200 and any(mine(s) for s in listed):
+                  print("veredito confirmado no commit %s: %s (%s)" % (sha, state, desc)); sys.exit(0)
+              time.sleep(2)
+          fail("o status nao aparece no commit " + sha)
+          PUBLISH
+          # O shell do GitHub para no primeiro erro; aqui um teste reprovado ainda precisa publicar o veredito.
+          RC=0; OUT="$(python3 "$RUNNER_TEMP/verify.py" src)" || RC=$?
+          echo "$OUT"
+          STATE=success; [ "$RC" -eq 0 ] || STATE=failure
+          if ! STATE="$STATE" DESC="$OUT" python3 "$RUNNER_TEMP/publish.py"; then
+            echo "FALHA: veredito nao publicado/confirmado no commit $SHA"; exit 3
+          fi
+          exit "$RC"
